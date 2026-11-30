@@ -2,7 +2,7 @@ using ClickerServer;
 using Microsoft.EntityFrameworkCore;
 
 var builder = WebApplication.CreateBuilder(args);
-builder.WebHost.UseUrls("http://localhost:5080");
+builder.WebHost.UseUrls(Environment.GetEnvironmentVariable("CLICKER_SERVER_URL") ?? "http://localhost:5080");
 builder.Services.AddDbContext<GameDb>(options =>
     options.UseSqlite("Data Source=clicker.db"));
 
@@ -11,23 +11,117 @@ var app = builder.Build();
 using (var scope = app.Services.CreateScope())
 {
     var db = scope.ServiceProvider.GetRequiredService<GameDb>();
-    db.Database.EnsureCreated();
+    await GameDb.InitializeAsync(db);
 }
 
 app.MapGet("/", () => "who is osi? API is running");
 
-app.MapGet("/api/game/{playerId}", async (string playerId, GameDb db) =>
+app.MapPost("/api/players/register", async (RegisterPlayerRequest? request, GameDb db) =>
 {
-    var player = await GetPlayer(playerId, db);
+    var username = request?.Username?.Trim();
+    if (string.IsNullOrWhiteSpace(username) || username.Length > 40)
+        return Results.BadRequest(new { message = "Имя игрока должно содержать от 1 до 40 символов." });
+
+    var player = await db.Players.FirstOrDefaultAsync(p => p.Username == username);
+    if (player is null)
+    {
+        player = new PlayerState { Username = username, LastUpdatedUtc = DateTime.UtcNow };
+        db.Players.Add(player);
+        try
+        {
+            await db.SaveChangesAsync();
+        }
+        catch (DbUpdateException)
+        {
+            db.ChangeTracker.Clear();
+            player = await db.Players.FirstOrDefaultAsync(p => p.Username == username);
+            if (player is null) throw;
+        }
+    }
+
+    return Results.Ok(ToDto(player));
+});
+
+app.MapGet("/api/players/{id:int}", async (int id, GameDb db) =>
+{
+    var player = await db.Players.FindAsync(id);
+    return player is null ? Results.NotFound(new { message = "Игрок не найден." }) : Results.Ok(ToDto(player));
+});
+
+app.MapPost("/api/players/{id:int}/click", async (int id, ClickBatchRequest request, GameDb db) =>
+{
+    if (request.OperationId == Guid.Empty)
+        return Results.BadRequest(new { message = "Нужен уникальный идентификатор операции." });
+    if (request.ClickCount is < 1 or > 10_000)
+        return Results.BadRequest(new { message = "Количество кликов должно быть от 1 до 10 000." });
+
+    await using var transaction = await db.Database.BeginTransactionAsync();
+    var operation = await db.ClickOperations.FindAsync(request.OperationId);
+    if (operation is not null)
+    {
+        if (operation.PlayerId != id || operation.ClickCount != request.ClickCount)
+            return Results.Conflict(new { message = "Этот идентификатор уже использован для другого пакета кликов." });
+
+        var savedPlayer = await db.Players.FindAsync(id);
+        if (savedPlayer is null) return Results.NotFound(new { message = "Игрок не найден." });
+        return Results.Ok(ToDto(savedPlayer));
+    }
+
+    var player = await db.Players.FindAsync(id);
+    if (player is null) return Results.NotFound(new { message = "Игрок не найден." });
+    if (player.TotalClicks > long.MaxValue - request.ClickCount)
+        return Results.BadRequest(new { message = "Достигнут предел счётчика кликов." });
+
+    ApplyPassiveIncome(player);
+    var addedCookies = player.ClickPower * request.ClickCount;
+    if (!double.IsFinite(addedCookies) || !double.IsFinite(player.Cookies + addedCookies) ||
+        !double.IsFinite(player.TotalCookiesEarned + addedCookies))
+        return Results.BadRequest(new { message = "Пакет кликов превышает допустимый диапазон." });
+
+    player.Cookies += addedCookies;
+    player.TotalClicks += request.ClickCount;
+    player.TotalCookiesEarned += addedCookies;
+    db.ClickOperations.Add(new ClickOperation
+    {
+        OperationId = request.OperationId,
+        PlayerId = id,
+        ClickCount = request.ClickCount,
+        CreatedAtUtc = DateTime.UtcNow
+    });
+    await db.SaveChangesAsync();
+    await transaction.CommitAsync();
+    return Results.Ok(ToDto(player));
+});
+
+app.MapGet("/api/leaderboard", async (int? limit, GameDb db) =>
+{
+    var take = Math.Clamp(limit ?? 100, 1, 100);
+    var leaders = await db.Players.AsNoTracking()
+        .OrderByDescending(p => p.TotalClicks)
+        .ThenBy(p => p.Username)
+        .Take(take)
+        .Select(p => new LeaderboardDto(p.Id, p.Username, p.TotalClicks, p.CreatedAtUtc))
+        .ToListAsync();
+    return Results.Ok(leaders);
+});
+
+app.MapGet("/api/game/{playerId:int}", async (int playerId, GameDb db) =>
+{
+    var player = await db.Players.FindAsync(playerId);
+    if (player is null) return Results.NotFound(new { message = "Игрок не найден." });
     ApplyPassiveIncome(player);
     await db.SaveChangesAsync();
     return Results.Ok(ToDto(player));
 });
 
-app.MapPost("/api/game/{playerId}/click", async (string playerId, GameDb db) =>
+app.MapPost("/api/game/{playerId:int}/click", async (int playerId, GameDb db) =>
 {
-    var player = await GetPlayer(playerId, db);
+    var player = await db.Players.FindAsync(playerId);
+    if (player is null) return Results.NotFound(new { message = "Игрок не найден." });
     ApplyPassiveIncome(player);
+    if (player.TotalClicks == long.MaxValue || !double.IsFinite(player.Cookies + player.ClickPower) ||
+        !double.IsFinite(player.TotalCookiesEarned + player.ClickPower))
+        return Results.BadRequest(new { message = "Достигнут предел игрового счётчика." });
     player.Cookies += player.ClickPower;
     player.TotalClicks++;
     player.TotalCookiesEarned += player.ClickPower;
@@ -35,9 +129,10 @@ app.MapPost("/api/game/{playerId}/click", async (string playerId, GameDb db) =>
     return Results.Ok(ToDto(player));
 });
 
-app.MapPost("/api/game/{playerId}/upgrade/{type}", async (string playerId, string type, GameDb db) =>
+app.MapPost("/api/game/{playerId:int}/upgrade/{type}", async (int playerId, string type, GameDb db) =>
 {
-    var player = await GetPlayer(playerId, db);
+    var player = await db.Players.FindAsync(playerId);
+    if (player is null) return Results.NotFound(new { message = "Игрок не найден." });
     ApplyPassiveIncome(player);
 
     if (type == "click")
@@ -69,16 +164,18 @@ app.MapPost("/api/game/{playerId}/upgrade/{type}", async (string playerId, strin
     return Results.Ok(ToDto(player));
 });
 
-app.MapPost("/api/game/{playerId}/rebirth", async (string playerId, GameDb db) =>
+app.MapPost("/api/game/{playerId:int}/rebirth", async (int playerId, GameDb db) =>
 {
-    var player = await GetPlayer(playerId, db);
+    var player = await db.Players.FindAsync(playerId);
+    if (player is null) return Results.NotFound(new { message = "Игрок не найден." });
     ApplyPassiveIncome(player);
 
-    // Очки перерождения начисляются за накопленные печеньки.
     var gainedPoints = (int)Math.Floor(Math.Sqrt(player.Cookies / 10000.0));
     if (gainedPoints < 1)
         return Results.BadRequest(new { message = "Нужно минимум 10 000 печенек для перерождения." });
 
+    if (player.RebirthPoints > int.MaxValue - gainedPoints || player.Rebirths == int.MaxValue)
+        return Results.BadRequest(new { message = "Достигнут предел счётчика перерождений." });
     player.RebirthPoints += gainedPoints;
     player.Rebirths++;
     player.Cookies = 0;
@@ -93,21 +190,6 @@ app.MapPost("/api/game/{playerId}/rebirth", async (string playerId, GameDb db) =
 });
 
 app.Run();
-
-static async Task<PlayerState> GetPlayer(string playerId, GameDb db)
-{
-    playerId = playerId.Trim();
-    if (string.IsNullOrWhiteSpace(playerId) || playerId.Length > 40)
-        throw new ArgumentException("Имя игрока должно содержать от 1 до 40 символов.");
-
-    var player = await db.Players.FindAsync(playerId);
-    if (player != null) return player;
-
-    player = new PlayerState { Id = playerId, LastUpdatedUtc = DateTime.UtcNow };
-    db.Players.Add(player);
-    await db.SaveChangesAsync();
-    return player;
-}
 
 static void ApplyPassiveIncome(PlayerState player)
 {
@@ -134,9 +216,8 @@ static GameDto ToDto(PlayerState p)
     if (p.Rebirths >= 5) achievements.Add("Пять перерождений");
 
     return new GameDto(
-        p.Id, p.Cookies, p.ClickPower, p.PassivePerSecond,
+        p.Id, p.Username, p.Cookies, p.ClickPower, p.PassivePerSecond,
         p.TotalClicks, p.TotalCookiesEarned, p.ClickUpgradeCount,
         p.PassiveUpgradeCount, p.RebirthPoints, p.Rebirths,
-        ClickUpgradeCost(p.ClickUpgradeCount),
-        PassiveUpgradeCost(p.PassiveUpgradeCount), achievements);
+        ClickUpgradeCost(p.ClickUpgradeCount), PassiveUpgradeCost(p.PassiveUpgradeCount), achievements);
 }

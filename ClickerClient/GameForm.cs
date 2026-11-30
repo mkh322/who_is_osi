@@ -1,6 +1,4 @@
-using System.Net;
 using System.Net.Http.Json;
-using System.Text.Json;
 
 namespace ClickerClient;
 
@@ -17,29 +15,78 @@ public class GameForm : Form
     private readonly Button _clickUpgradeButton = new() { Width = 250, Height = 55 };
     private readonly Button _passiveUpgradeButton = new() { Width = 250, Height = 55 };
     private readonly Button _rebirthButton = new() { Text = "Перерождение", Width = 250, Height = 45 };
-    private readonly ListBox _achievementsList = new() { Width = 250, Height = 180 };
+    private readonly ListBox _achievementsList = new() { Width = 250, Height = 150 };
+    private readonly ListBox _leaderboardList = new() { Width = 320, Height = 130 };
     private GameState? _state;
+    private int? _playerId;
+    private string? _registeredUsername;
+    private int _pendingClicks;
+    private PendingClickBatch? _inFlightBatch;
     private bool _busy;
+    private bool _clickFlushBusy;
+    private bool _closeAfterFlushRequested;
+    private bool _closingAfterFlush;
+    private int _leaderboardTicks;
 
     public GameForm()
     {
         Text = "who is osi?";
-        Width = 760;
-        Height = 570;
+        Width = 800;
+        Height = 790;
         StartPosition = FormStartPosition.CenterScreen;
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false;
         BuildInterface();
 
-        _clickButton.Click += async (_, _) => await SendAction("click");
+        _clickButton.Click += (_, _) => QueueClick();
         _clickUpgradeButton.Click += async (_, _) => await SendAction("upgrade/click");
         _passiveUpgradeButton.Click += async (_, _) => await SendAction("upgrade/passive");
         _rebirthButton.Click += async (_, _) => await SendAction("rebirth");
-        _timer.Tick += async (_, _) => await RefreshState();
+        _timer.Tick += async (_, _) =>
+        {
+            await FlushPendingClicks();
+            if (_closeAfterFlushRequested && _pendingClicks == 0 && _inFlightBatch is null && !_clickFlushBusy)
+            {
+                _closingAfterFlush = true;
+                Close();
+                return;
+            }
+            await RefreshState();
+            if (++_leaderboardTicks >= 5)
+            {
+                _leaderboardTicks = 0;
+                await RefreshLeaderboard();
+            }
+        };
         Shown += async (_, _) =>
         {
-            await RefreshState();
+            await LoadPlayer();
+            await RefreshLeaderboard();
             _timer.Start();
+        };
+        FormClosing += async (_, e) =>
+        {
+            if (_closingAfterFlush) return;
+            if (_pendingClicks > 0 || _inFlightBatch is not null || _clickFlushBusy)
+            {
+                e.Cancel = true;
+                _closeAfterFlushRequested = true;
+                _timer.Stop();
+                if (await FlushPendingClicks())
+                {
+                    _closingAfterFlush = true;
+                    Close();
+                }
+                else
+                {
+                    _statusLabel.Text = "Ожидаю сохранения кликов на сервере. Окно закроется после восстановления соединения.";
+                    _timer.Start();
+                }
+                return;
+            }
+
+            _timer.Stop();
+            _http.Dispose();
         };
         FormClosed += (_, _) => { _timer.Stop(); _http.Dispose(); };
     }
@@ -59,7 +106,7 @@ public class GameForm : Form
         _playerName.Location = new Point(125, 70);
         Controls.Add(_playerName);
         var loadButton = new Button { Text = "Загрузить", Location = new Point(265, 68), Width = 100 };
-        loadButton.Click += async (_, _) => await RefreshState();
+        loadButton.Click += async (_, _) => await LoadPlayer();
         Controls.Add(loadButton);
 
         _cookiesLabel.SetBounds(30, 120, 400, 45);
@@ -85,26 +132,58 @@ public class GameForm : Form
         _rebirthButton.Location = new Point(440, 300);
         Controls.Add(_rebirthButton);
 
-        Controls.Add(new Label { Text = "ДОСТИЖЕНИЯ", Font = new Font("Segoe UI", 13, FontStyle.Bold), AutoSize = true, Location = new Point(440, 365) });
-        _achievementsList.Location = new Point(440, 395);
+        Controls.Add(new Label { Text = "ДОСТИЖЕНИЯ", Font = new Font("Segoe UI", 13, FontStyle.Bold), AutoSize = true, Location = new Point(440, 355) });
+        _achievementsList.Location = new Point(440, 385);
         Controls.Add(_achievementsList);
 
-        _statusLabel.SetBounds(30, 470, 680, 35);
+        Controls.Add(new Label { Text = "ТАБЛИЦА ЛИДЕРОВ", Font = new Font("Segoe UI", 13, FontStyle.Bold), AutoSize = true, Location = new Point(30, 440) });
+        _leaderboardList.Location = new Point(30, 475);
+        Controls.Add(_leaderboardList);
+        var leaderboardButton = new Button { Text = "Обновить рейтинг", Location = new Point(370, 475), Width = 150 };
+        leaderboardButton.Click += async (_, _) => await RefreshLeaderboard();
+        Controls.Add(leaderboardButton);
+
+        _statusLabel.SetBounds(30, 650, 730, 60);
         _statusLabel.ForeColor = Color.DarkSlateGray;
         Controls.Add(_statusLabel);
     }
 
-    private string PlayerId => Uri.EscapeDataString(_playerName.Text.Trim());
-
-    private async Task RefreshState()
+    private async Task LoadPlayer()
     {
         if (_busy || string.IsNullOrWhiteSpace(_playerName.Text)) return;
+        if (_playerId.HasValue && !string.Equals(_registeredUsername, _playerName.Text.Trim(), StringComparison.OrdinalIgnoreCase))
+        {
+            if (!await FlushPendingClicks())
+            {
+                _statusLabel.Text = "Не удалось сохранить клики. Проверь сервер перед сменой игрока.";
+                return;
+            }
+            _playerId = null;
+            _state = null;
+        }
+
         _busy = true;
         try
         {
-            var state = await _http.GetFromJsonAsync<GameState>($"api/game/{PlayerId}");
-            if (state != null) ShowState(state);
-            _statusLabel.Text = "Подключено к серверу. Прогресс хранится в SQLite на стороне сервера.";
+            if (!_playerId.HasValue)
+            {
+                var response = await _http.PostAsJsonAsync("api/players/register", new RegisterRequest(_playerName.Text.Trim()));
+                if (!response.IsSuccessStatusCode)
+                {
+                    _statusLabel.Text = await ReadError(response) ?? "Не удалось зарегистрировать игрока.";
+                    return;
+                }
+                _state = await response.Content.ReadFromJsonAsync<GameState>();
+                _playerId = _state?.PlayerId;
+                _registeredUsername = _state?.Username;
+            }
+            else
+            {
+                _state = await _http.GetFromJsonAsync<GameState>($"api/players/{_playerId.Value}");
+            }
+
+            if (_state is not null) ShowState(_state);
+            _statusLabel.Text = $"Игрок {_registeredUsername} подключён. ID: {_playerId}. Прогресс хранится на сервере.";
         }
         catch (Exception ex)
         {
@@ -113,36 +192,152 @@ public class GameForm : Form
         finally { _busy = false; }
     }
 
-    private async Task SendAction(string action)
+    private void QueueClick()
     {
-        if (_busy || string.IsNullOrWhiteSpace(_playerName.Text)) return;
-        _busy = true;
+        if (_busy || !_playerId.HasValue || _state is null) return;
+        _pendingClicks++;
+        RenderState();
+        if (_pendingClicks >= 10) _ = FlushPendingClicks();
+    }
+
+    private async Task<bool> FlushPendingClicks()
+    {
+        if (_clickFlushBusy) return false;
+        if (!_playerId.HasValue) return _pendingClicks == 0 && _inFlightBatch is null;
+
+        _clickFlushBusy = true;
         try
         {
-            var response = await _http.PostAsync($"api/game/{PlayerId}/{action}", null);
+            while (_pendingClicks > 0 || _inFlightBatch is not null)
+            {
+                if (_inFlightBatch is null)
+                {
+                    var count = Math.Min(_pendingClicks, 10_000);
+                    _pendingClicks -= count;
+                    _inFlightBatch = new PendingClickBatch(_playerId.Value, count, Guid.NewGuid());
+                    RenderState();
+                }
+
+                var batch = _inFlightBatch;
+                try
+                {
+                    var response = await _http.PostAsJsonAsync($"api/players/{batch.PlayerId}/click",
+                        new ClickBatchRequest(batch.OperationId, batch.ClickCount));
+                    if (!response.IsSuccessStatusCode)
+                    {
+                        _statusLabel.Text = await ReadError(response) ?? "Не удалось сохранить клики.";
+                        RenderState();
+                        return false;
+                    }
+
+                    var state = await response.Content.ReadFromJsonAsync<GameState>();
+                    _inFlightBatch = null;
+                    if (state is not null) ShowState(state);
+                }
+                catch (Exception ex)
+                {
+                    // Keep the same operation ID so a retry cannot award the batch twice.
+                    _statusLabel.Text = "Клики ожидают отправки. Проверь соединение: " + ex.Message;
+                    RenderState();
+                    return false;
+                }
+            }
+            return true;
+        }
+        finally { _clickFlushBusy = false; }
+    }
+
+    private async Task RefreshState()
+    {
+        if (_busy || !_playerId.HasValue) return;
+        try
+        {
+            var state = await _http.GetFromJsonAsync<GameState>($"api/game/{_playerId.Value}");
+            if (state is not null) ShowState(state);
+        }
+        catch (Exception ex)
+        {
+            _statusLabel.Text = "Нет соединения с сервером. Прогресс останется в очереди клиента. " + ex.Message;
+        }
+    }
+
+    private async Task SendAction(string action)
+    {
+        if (_busy || !_playerId.HasValue) return;
+        if (!await FlushPendingClicks()) return;
+
+        _busy = true;
+        _clickButton.Enabled = false;
+        try
+        {
+            var response = await _http.PostAsync($"api/game/{_playerId.Value}/{action}", null);
             if (!response.IsSuccessStatusCode)
             {
-                var error = await response.Content.ReadFromJsonAsync<ErrorResponse>();
-                _statusLabel.Text = error?.Message ?? "Не удалось выполнить действие.";
+                _statusLabel.Text = await ReadError(response) ?? "Не удалось выполнить действие.";
                 return;
             }
 
             var state = await response.Content.ReadFromJsonAsync<GameState>();
-            if (state != null) ShowState(state);
+            if (state is not null) ShowState(state);
             _statusLabel.Text = "Данные сохранены на сервере.";
         }
         catch (Exception ex)
         {
             _statusLabel.Text = "Ошибка соединения: " + ex.Message;
         }
-        finally { _busy = false; }
+        finally
+        {
+            _busy = false;
+            _clickButton.Enabled = true;
+        }
     }
 
-    private void ShowState(GameState s)
+    private async Task RefreshLeaderboard()
     {
-        _state = s;
-        _cookiesLabel.Text = $"Печеньки: {s.Cookies:N0}";
-        _statsLabel.Text = $"За клик: {s.ClickPower:N0}\nПассивный доход: {s.PassivePerSecond:N1} / сек\nВсего кликов: {s.TotalClicks:N0}\nВсего заработано: {s.TotalCookiesEarned:N0}";
+        try
+        {
+            var leaders = await _http.GetFromJsonAsync<List<LeaderboardEntry>>("api/leaderboard?limit=10");
+            _leaderboardList.BeginUpdate();
+            _leaderboardList.Items.Clear();
+            if (leaders is not null)
+            {
+                for (var i = 0; i < leaders.Count; i++)
+                    _leaderboardList.Items.Add($"{i + 1}. {leaders[i].Username} — {leaders[i].TotalClicks:N0} кликов");
+            }
+            if (_leaderboardList.Items.Count == 0) _leaderboardList.Items.Add("Пока нет игроков.");
+            _leaderboardList.EndUpdate();
+        }
+        catch (Exception ex)
+        {
+            _leaderboardList.Items.Clear();
+            _leaderboardList.Items.Add("Рейтинг недоступен: " + ex.Message);
+        }
+    }
+
+    private static async Task<string?> ReadError(HttpResponseMessage response)
+    {
+        try
+        {
+            var error = await response.Content.ReadFromJsonAsync<ErrorResponse>();
+            return error?.Message;
+        }
+        catch { return null; }
+    }
+
+    private void ShowState(GameState state)
+    {
+        _state = state;
+        _playerId = state.PlayerId;
+        _registeredUsername = state.Username;
+        RenderState();
+    }
+
+    private void RenderState()
+    {
+        if (_state is not { } s) return;
+        var optimisticClicks = (long)_pendingClicks + (_inFlightBatch?.ClickCount ?? 0);
+        _cookiesLabel.Text = $"Печеньки: {s.Cookies + optimisticClicks * s.ClickPower:N0}";
+        _statsLabel.Text = $"За клик: {s.ClickPower:N0}\nПассивный доход: {s.PassivePerSecond:N1} / сек\nВсего кликов: {s.TotalClicks + optimisticClicks:N0}\nВсего заработано: {s.TotalCookiesEarned + optimisticClicks * s.ClickPower:N0}";
         _clickUpgradeButton.Text = $"Улучшить клик (+1)\nЦена: {s.ClickUpgradeCost:N0}";
         _passiveUpgradeButton.Text = $"Пассивный доход (+1/сек)\nЦена: {s.PassiveUpgradeCost:N0}";
         _metaLabel.Text = $"Очки перерождения: {s.RebirthPoints}\nПерерождений: {s.Rebirths}";
@@ -154,9 +349,14 @@ public class GameForm : Form
             _achievementsList.Items.Add((s.Achievements ?? new List<string>()).Contains(achievement) ? "✓ " + achievement : "🔒 " + achievement);
     }
 
+    private record RegisterRequest(string Username);
+    private record ClickBatchRequest(Guid OperationId, int ClickCount);
+    private record PendingClickBatch(int PlayerId, int ClickCount, Guid OperationId);
+
     private class GameState
     {
-        public string PlayerId { get; set; } = "";
+        public int PlayerId { get; set; }
+        public string Username { get; set; } = "";
         public double Cookies { get; set; }
         public double ClickPower { get; set; }
         public double PassivePerSecond { get; set; }
@@ -169,6 +369,14 @@ public class GameForm : Form
         public double ClickUpgradeCost { get; set; }
         public double PassiveUpgradeCost { get; set; }
         public List<string>? Achievements { get; set; }
+    }
+
+    private class LeaderboardEntry
+    {
+        public int PlayerId { get; set; }
+        public string Username { get; set; } = "";
+        public long TotalClicks { get; set; }
+        public DateTime CreatedAtUtc { get; set; }
     }
 
     private class ErrorResponse { public string? Message { get; set; } }
