@@ -4,7 +4,7 @@ namespace ClickerClient;
 
 public class GameForm : Form
 {
-    private readonly HttpClient _http = new() { BaseAddress = new Uri("http://localhost:5080") };
+    private readonly HttpClient _http;
     private readonly System.Windows.Forms.Timer _timer = new() { Interval = 1000 };
     private readonly TextBox _playerName = new() { Text = "Игрок", Width = 130 };
     private readonly Label _cookiesLabel = new();
@@ -28,8 +28,9 @@ public class GameForm : Form
     private bool _closingAfterFlush;
     private int _leaderboardTicks;
 
-    public GameForm()
+    public GameForm(Uri serverUrl)
     {
+        _http = new HttpClient { BaseAddress = serverUrl };
         Text = "who is osi?";
         Width = 800;
         Height = 790;
@@ -187,7 +188,7 @@ public class GameForm : Form
         }
         catch (Exception ex)
         {
-            _statusLabel.Text = "Нет соединения с сервером. Запусти ClickerServer. " + ex.Message;
+            _statusLabel.Text = ConnectionErrorMessage(ex);
         }
         finally { _busy = false; }
     }
@@ -234,10 +235,10 @@ public class GameForm : Form
                     _inFlightBatch = null;
                     if (state is not null) ShowState(state);
                 }
-                catch (Exception ex)
+                catch (Exception)
                 {
                     // Keep the same operation ID so a retry cannot award the batch twice.
-                    _statusLabel.Text = "Клики ожидают отправки. Проверь соединение: " + ex.Message;
+                    _statusLabel.Text = "Не удалось связаться с сервером. Клики ожидают отправки; проверьте соединение и повторите попытку.";
                     RenderState();
                     return false;
                 }
@@ -257,7 +258,7 @@ public class GameForm : Form
         }
         catch (Exception ex)
         {
-            _statusLabel.Text = "Нет соединения с сервером. Прогресс останется в очереди клиента. " + ex.Message;
+            _statusLabel.Text = ConnectionErrorMessage(ex);
         }
     }
 
@@ -283,7 +284,7 @@ public class GameForm : Form
         }
         catch (Exception ex)
         {
-            _statusLabel.Text = "Ошибка соединения: " + ex.Message;
+            _statusLabel.Text = ConnectionErrorMessage(ex);
         }
         finally
         {
@@ -307,10 +308,10 @@ public class GameForm : Form
             if (_leaderboardList.Items.Count == 0) _leaderboardList.Items.Add("Пока нет игроков.");
             _leaderboardList.EndUpdate();
         }
-        catch (Exception ex)
+        catch (Exception)
         {
             _leaderboardList.Items.Clear();
-            _leaderboardList.Items.Add("Рейтинг недоступен: " + ex.Message);
+            _leaderboardList.Items.Add("Рейтинг недоступен. Проверьте соединение с сервером.");
         }
     }
 
@@ -323,6 +324,11 @@ public class GameForm : Form
         }
         catch { return null; }
     }
+
+    private static string ConnectionErrorMessage(Exception exception) =>
+        exception is HttpRequestException or TaskCanceledException
+            ? "Не удалось связаться с сервером. Проверьте его доступность и адрес в config.json."
+            : "Не удалось обработать ответ сервера. Повторите попытку позже.";
 
     private void ShowState(GameState state)
     {
