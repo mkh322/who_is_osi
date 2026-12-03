@@ -1,8 +1,11 @@
+using System.Security.Cryptography;
+using System.Globalization;
+using System.Text;
 using ClickerServer;
 using Microsoft.EntityFrameworkCore;
 
 var builder = WebApplication.CreateBuilder(args);
-builder.WebHost.UseUrls(Environment.GetEnvironmentVariable("CLICKER_SERVER_URL") ?? "http://localhost:5080");
+builder.WebHost.UseUrls("http://localhost:5080");
 builder.Services.AddDbContext<GameDb>(options =>
     options.UseSqlite("Data Source=clicker.db"));
 
@@ -11,117 +14,147 @@ var app = builder.Build();
 using (var scope = app.Services.CreateScope())
 {
     var db = scope.ServiceProvider.GetRequiredService<GameDb>();
-    await GameDb.InitializeAsync(db);
+    db.Database.EnsureCreated();
+    db.Database.ExecuteSqlRaw("""
+        CREATE TABLE IF NOT EXISTS "PlayerAccounts" (
+            "PlayerId" TEXT NOT NULL CONSTRAINT "PK_PlayerAccounts" PRIMARY KEY,
+            "Username" TEXT NOT NULL,
+            "NormalizedUsername" TEXT NOT NULL,
+            "PasswordHash" TEXT NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS "IX_PlayerAccounts_NormalizedUsername"
+            ON "PlayerAccounts" ("NormalizedUsername");
+        CREATE TABLE IF NOT EXISTS "PlayerSessions" (
+            "TokenHash" TEXT NOT NULL CONSTRAINT "PK_PlayerSessions" PRIMARY KEY,
+            "PlayerId" TEXT NOT NULL,
+            "ExpiresAtUtc" TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS "IX_PlayerSessions_PlayerId"
+            ON "PlayerSessions" ("PlayerId");
+        """);
 }
 
 app.MapGet("/", () => "who is osi? API is running");
 
-app.MapPost("/api/players/register", async (RegisterPlayerRequest? request, GameDb db) =>
+app.MapPost("/api/auth/register", async (AuthRequest? request, GameDb db) =>
 {
-    var username = request?.Username?.Trim();
-    if (string.IsNullOrWhiteSpace(username) || username.Length > 40)
-        return Results.BadRequest(new { message = "Имя игрока должно содержать от 1 до 40 символов." });
+    if (request is null)
+        return Results.BadRequest(new { message = "Укажите имя пользователя и пароль." });
+    if (!TryNormalizeUsername(request.Username, out var username, out var normalizedUsername, out var usernameError))
+        return Results.BadRequest(new { message = usernameError });
 
-    var player = await db.Players.FirstOrDefaultAsync(p => p.Username == username);
-    if (player is null)
+    if (request.Password is null || request.Password.Length < 8 || request.Password.Length > 128)
+        return Results.BadRequest(new { message = "Пароль должен содержать от 8 до 128 символов." });
+
+    if (await db.PlayerAccounts.AnyAsync(account => account.NormalizedUsername == normalizedUsername))
+        return Results.Conflict(new { message = "Это имя пользователя уже занято." });
+
+    var player = await db.Players.SingleOrDefaultAsync(existing => existing.Username == username);
+    await using var transaction = await db.Database.BeginTransactionAsync();
+
+    try
     {
-        player = new PlayerState { Username = username, LastUpdatedUtc = DateTime.UtcNow };
-        db.Players.Add(player);
-        try
+        if (player is null)
         {
+            var now = DateTime.UtcNow;
+            player = new PlayerState
+            {
+                Username = username,
+                CreatedAtUtc = now,
+                LastUpdatedUtc = now
+            };
+            db.Players.Add(player);
             await db.SaveChangesAsync();
         }
-        catch (DbUpdateException)
+
+        var playerId = player.Id.ToString(CultureInfo.InvariantCulture);
+        var account = new PlayerAccount
         {
-            db.ChangeTracker.Clear();
-            player = await db.Players.FirstOrDefaultAsync(p => p.Username == username);
-            if (player is null) throw;
-        }
-    }
+            PlayerId = playerId,
+            Username = player.Username,
+            NormalizedUsername = normalizedUsername,
+            PasswordHash = HashPassword(request.Password)
+        };
+        var session = CreateSession(playerId);
 
-    return Results.Ok(ToDto(player));
+        db.PlayerAccounts.Add(account);
+        db.PlayerSessions.Add(session.Session);
+        await db.SaveChangesAsync();
+        await transaction.CommitAsync();
+
+        return Results.Created($"/api/game/{playerId}", new AuthResponse(
+            playerId, username, session.AccessToken, session.Session.ExpiresAtUtc));
+    }
+    catch (DbUpdateException)
+    {
+        await transaction.RollbackAsync();
+        db.ChangeTracker.Clear();
+
+        if (await db.PlayerAccounts.AnyAsync(existing => existing.NormalizedUsername == normalizedUsername))
+            return Results.Conflict(new { message = "Это имя пользователя уже занято." });
+
+        throw;
+    }
 });
 
-app.MapGet("/api/players/{id:int}", async (int id, GameDb db) =>
+app.MapPost("/api/auth/login", async (AuthRequest? request, GameDb db) =>
 {
-    var player = await db.Players.FindAsync(id);
-    return player is null ? Results.NotFound(new { message = "Игрок не найден." }) : Results.Ok(ToDto(player));
-});
+    if (request is null)
+        return Results.BadRequest(new { message = "Укажите имя пользователя и пароль." });
+    if (!TryNormalizeUsername(request.Username, out _, out var normalizedUsername, out var usernameError))
+        return Results.BadRequest(new { message = usernameError });
 
-app.MapPost("/api/players/{id:int}/click", async (int id, ClickBatchRequest request, GameDb db) =>
-{
-    if (request.OperationId == Guid.Empty)
-        return Results.BadRequest(new { message = "Нужен уникальный идентификатор операции." });
-    if (request.ClickCount is < 1 or > 10_000)
-        return Results.BadRequest(new { message = "Количество кликов должно быть от 1 до 10 000." });
+    if (request.Password is null)
+        return Results.BadRequest(new { message = "Укажите пароль." });
+    if (request.Password.Length > 128)
+        return Results.BadRequest(new { message = "Пароль должен содержать не более 128 символов." });
 
-    await using var transaction = await db.Database.BeginTransactionAsync();
-    var operation = await db.ClickOperations.FindAsync(request.OperationId);
-    if (operation is not null)
-    {
-        if (operation.PlayerId != id || operation.ClickCount != request.ClickCount)
-            return Results.Conflict(new { message = "Этот идентификатор уже использован для другого пакета кликов." });
+    var account = await db.PlayerAccounts.SingleOrDefaultAsync(existing => existing.NormalizedUsername == normalizedUsername);
+    if (account is null || !VerifyPassword(request.Password, account.PasswordHash))
+        return Results.Unauthorized();
 
-        var savedPlayer = await db.Players.FindAsync(id);
-        if (savedPlayer is null) return Results.NotFound(new { message = "Игрок не найден." });
-        return Results.Ok(ToDto(savedPlayer));
-    }
-
-    var player = await db.Players.FindAsync(id);
-    if (player is null) return Results.NotFound(new { message = "Игрок не найден." });
-    if (player.TotalClicks > long.MaxValue - request.ClickCount)
-        return Results.BadRequest(new { message = "Достигнут предел счётчика кликов." });
-
-    ApplyPassiveIncome(player);
-    var addedCookies = player.ClickPower * request.ClickCount;
-    if (!double.IsFinite(addedCookies) || !double.IsFinite(player.Cookies + addedCookies) ||
-        !double.IsFinite(player.TotalCookiesEarned + addedCookies))
-        return Results.BadRequest(new { message = "Пакет кликов превышает допустимый диапазон." });
-
-    player.Cookies += addedCookies;
-    player.TotalClicks += request.ClickCount;
-    player.TotalCookiesEarned += addedCookies;
-    db.ClickOperations.Add(new ClickOperation
-    {
-        OperationId = request.OperationId,
-        PlayerId = id,
-        ClickCount = request.ClickCount,
-        CreatedAtUtc = DateTime.UtcNow
-    });
+    var session = CreateSession(account.PlayerId);
+    db.PlayerSessions.Add(session.Session);
     await db.SaveChangesAsync();
-    await transaction.CommitAsync();
-    return Results.Ok(ToDto(player));
+
+    return Results.Ok(new AuthResponse(
+        account.PlayerId, account.Username, session.AccessToken, session.Session.ExpiresAtUtc));
 });
 
-app.MapGet("/api/leaderboard", async (int? limit, GameDb db) =>
+app.MapGet("/api/game/{playerId}", async (string playerId, HttpContext context, GameDb db) =>
 {
-    var take = Math.Clamp(limit ?? 100, 1, 100);
-    var leaders = await db.Players.AsNoTracking()
-        .OrderByDescending(p => p.TotalClicks)
-        .ThenBy(p => p.Username)
-        .Take(take)
-        .Select(p => new LeaderboardDto(p.Id, p.Username, p.TotalClicks, p.CreatedAtUtc))
-        .ToListAsync();
-    return Results.Ok(leaders);
-});
+    var authenticatedPlayerId = await GetAuthenticatedPlayerId(context, db);
+    if (authenticatedPlayerId is null)
+        return Results.Unauthorized();
+    if (!string.Equals(playerId, authenticatedPlayerId, StringComparison.Ordinal))
+        return Results.StatusCode(StatusCodes.Status403Forbidden);
 
-app.MapGet("/api/game/{playerId:int}", async (int playerId, GameDb db) =>
-{
-    var player = await db.Players.FindAsync(playerId);
-    if (player is null) return Results.NotFound(new { message = "Игрок не найден." });
+    if (!int.TryParse(authenticatedPlayerId, NumberStyles.None, CultureInfo.InvariantCulture, out var numericPlayerId))
+        return Results.Unauthorized();
+    var player = await db.Players.FindAsync(numericPlayerId);
+    if (player is null)
+        return Results.NotFound();
+
     ApplyPassiveIncome(player);
     await db.SaveChangesAsync();
     return Results.Ok(ToDto(player));
 });
 
-app.MapPost("/api/game/{playerId:int}/click", async (int playerId, GameDb db) =>
+app.MapPost("/api/game/{playerId}/click", async (string playerId, HttpContext context, GameDb db) =>
 {
-    var player = await db.Players.FindAsync(playerId);
-    if (player is null) return Results.NotFound(new { message = "Игрок не найден." });
+    var authenticatedPlayerId = await GetAuthenticatedPlayerId(context, db);
+    if (authenticatedPlayerId is null)
+        return Results.Unauthorized();
+    if (!string.Equals(playerId, authenticatedPlayerId, StringComparison.Ordinal))
+        return Results.StatusCode(StatusCodes.Status403Forbidden);
+
+    if (!int.TryParse(authenticatedPlayerId, NumberStyles.None, CultureInfo.InvariantCulture, out var numericPlayerId))
+        return Results.Unauthorized();
+    var player = await db.Players.FindAsync(numericPlayerId);
+    if (player is null)
+        return Results.NotFound();
+
     ApplyPassiveIncome(player);
-    if (player.TotalClicks == long.MaxValue || !double.IsFinite(player.Cookies + player.ClickPower) ||
-        !double.IsFinite(player.TotalCookiesEarned + player.ClickPower))
-        return Results.BadRequest(new { message = "Достигнут предел игрового счётчика." });
     player.Cookies += player.ClickPower;
     player.TotalClicks++;
     player.TotalCookiesEarned += player.ClickPower;
@@ -129,10 +162,20 @@ app.MapPost("/api/game/{playerId:int}/click", async (int playerId, GameDb db) =>
     return Results.Ok(ToDto(player));
 });
 
-app.MapPost("/api/game/{playerId:int}/upgrade/{type}", async (int playerId, string type, GameDb db) =>
+app.MapPost("/api/game/{playerId}/upgrade/{type}", async (string playerId, string type, HttpContext context, GameDb db) =>
 {
-    var player = await db.Players.FindAsync(playerId);
-    if (player is null) return Results.NotFound(new { message = "Игрок не найден." });
+    var authenticatedPlayerId = await GetAuthenticatedPlayerId(context, db);
+    if (authenticatedPlayerId is null)
+        return Results.Unauthorized();
+    if (!string.Equals(playerId, authenticatedPlayerId, StringComparison.Ordinal))
+        return Results.StatusCode(StatusCodes.Status403Forbidden);
+
+    if (!int.TryParse(authenticatedPlayerId, NumberStyles.None, CultureInfo.InvariantCulture, out var numericPlayerId))
+        return Results.Unauthorized();
+    var player = await db.Players.FindAsync(numericPlayerId);
+    if (player is null)
+        return Results.NotFound();
+
     ApplyPassiveIncome(player);
 
     if (type == "click")
@@ -164,18 +207,27 @@ app.MapPost("/api/game/{playerId:int}/upgrade/{type}", async (int playerId, stri
     return Results.Ok(ToDto(player));
 });
 
-app.MapPost("/api/game/{playerId:int}/rebirth", async (int playerId, GameDb db) =>
+app.MapPost("/api/game/{playerId}/rebirth", async (string playerId, HttpContext context, GameDb db) =>
 {
-    var player = await db.Players.FindAsync(playerId);
-    if (player is null) return Results.NotFound(new { message = "Игрок не найден." });
+    var authenticatedPlayerId = await GetAuthenticatedPlayerId(context, db);
+    if (authenticatedPlayerId is null)
+        return Results.Unauthorized();
+    if (!string.Equals(playerId, authenticatedPlayerId, StringComparison.Ordinal))
+        return Results.StatusCode(StatusCodes.Status403Forbidden);
+
+    if (!int.TryParse(authenticatedPlayerId, NumberStyles.None, CultureInfo.InvariantCulture, out var numericPlayerId))
+        return Results.Unauthorized();
+    var player = await db.Players.FindAsync(numericPlayerId);
+    if (player is null)
+        return Results.NotFound();
+
     ApplyPassiveIncome(player);
 
+    // Очки перерождения начисляются за накопленные печеньки.
     var gainedPoints = (int)Math.Floor(Math.Sqrt(player.Cookies / 10000.0));
     if (gainedPoints < 1)
         return Results.BadRequest(new { message = "Нужно минимум 10 000 печенек для перерождения." });
 
-    if (player.RebirthPoints > int.MaxValue - gainedPoints || player.Rebirths == int.MaxValue)
-        return Results.BadRequest(new { message = "Достигнут предел счётчика перерождений." });
     player.RebirthPoints += gainedPoints;
     player.Rebirths++;
     player.Cookies = 0;
@@ -190,6 +242,95 @@ app.MapPost("/api/game/{playerId:int}/rebirth", async (int playerId, GameDb db) 
 });
 
 app.Run();
+
+static async Task<string?> GetAuthenticatedPlayerId(HttpContext context, GameDb db)
+{
+    var authorization = context.Request.Headers.Authorization.ToString();
+    const string bearerPrefix = "Bearer ";
+    if (!authorization.StartsWith(bearerPrefix, StringComparison.OrdinalIgnoreCase))
+        return null;
+
+    var accessToken = authorization[bearerPrefix.Length..].Trim();
+    if (accessToken.Length == 0)
+        return null;
+
+    var tokenHash = HashAccessToken(accessToken);
+    var session = await db.PlayerSessions.SingleOrDefaultAsync(candidate => candidate.TokenHash == tokenHash);
+    if (session is null || session.ExpiresAtUtc <= DateTime.UtcNow)
+        return null;
+
+    return session.PlayerId;
+}
+
+static bool TryNormalizeUsername(string? input, out string username, out string normalizedUsername, out string error)
+{
+    if (input is null || input.Length > 128)
+    {
+        username = "";
+        normalizedUsername = "";
+        error = "Имя пользователя должно содержать от 1 до 40 символов.";
+        return false;
+    }
+
+    username = input.Trim().Normalize(NormalizationForm.FormKC);
+    normalizedUsername = username.ToUpperInvariant();
+    error = "";
+
+    if (string.IsNullOrWhiteSpace(username) || username.Length > 40)
+    {
+        error = "Имя пользователя должно содержать от 1 до 40 символов.";
+        return false;
+    }
+
+    return true;
+}
+
+static string HashPassword(string password)
+{
+    const int iterations = 600_000;
+    var salt = RandomNumberGenerator.GetBytes(16);
+    var hash = Rfc2898DeriveBytes.Pbkdf2(password, salt, iterations, HashAlgorithmName.SHA256, 32);
+    return $"pbkdf2-sha256${iterations}${Convert.ToBase64String(salt)}${Convert.ToBase64String(hash)}";
+}
+
+static bool VerifyPassword(string password, string storedHash)
+{
+    var parts = storedHash.Split('$');
+    if (parts.Length != 4 || parts[0] != "pbkdf2-sha256" ||
+        !int.TryParse(parts[1], out var iterations) || iterations is < 100_000 or > 1_000_000)
+        return false;
+
+    try
+    {
+        var salt = Convert.FromBase64String(parts[2]);
+        var expectedHash = Convert.FromBase64String(parts[3]);
+        if (salt.Length != 16 || expectedHash.Length != 32)
+            return false;
+
+        var actualHash = Rfc2898DeriveBytes.Pbkdf2(password, salt, iterations, HashAlgorithmName.SHA256, expectedHash.Length);
+        return CryptographicOperations.FixedTimeEquals(actualHash, expectedHash);
+    }
+    catch (FormatException)
+    {
+        return false;
+    }
+}
+
+static (PlayerSession Session, string AccessToken) CreateSession(string playerId)
+{
+    var randomBytes = RandomNumberGenerator.GetBytes(32);
+    var accessToken = Convert.ToBase64String(randomBytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+    var session = new PlayerSession
+    {
+        TokenHash = HashAccessToken(accessToken),
+        PlayerId = playerId,
+        ExpiresAtUtc = DateTime.UtcNow.AddDays(30)
+    };
+    return (session, accessToken);
+}
+
+static string HashAccessToken(string accessToken) =>
+    Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(accessToken)));
 
 static void ApplyPassiveIncome(PlayerState player)
 {
@@ -216,8 +357,13 @@ static GameDto ToDto(PlayerState p)
     if (p.Rebirths >= 5) achievements.Add("Пять перерождений");
 
     return new GameDto(
-        p.Id, p.Username, p.Cookies, p.ClickPower, p.PassivePerSecond,
+        p.Id.ToString(CultureInfo.InvariantCulture), p.Cookies, p.ClickPower, p.PassivePerSecond,
         p.TotalClicks, p.TotalCookiesEarned, p.ClickUpgradeCount,
         p.PassiveUpgradeCount, p.RebirthPoints, p.Rebirths,
-        ClickUpgradeCost(p.ClickUpgradeCount), PassiveUpgradeCost(p.PassiveUpgradeCount), achievements);
+        ClickUpgradeCost(p.ClickUpgradeCount),
+        PassiveUpgradeCost(p.PassiveUpgradeCount), achievements);
 }
+
+public record AuthRequest(string? Username, string? Password);
+
+public record AuthResponse(string PlayerId, string Username, string AccessToken, DateTime ExpiresAtUtc);
