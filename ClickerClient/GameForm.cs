@@ -22,17 +22,20 @@ public class GameForm : Form
     private readonly Button _passiveUpgradeButton = new() { Width = 250, Height = 55 };
     private readonly Button _rebirthButton = new() { Text = "Перерождение", Width = 250, Height = 45 };
     private readonly ListBox _achievementsList = new() { Width = 250, Height = 180 };
+    private readonly ListBox _leaderboardList = new() { HorizontalScrollbar = true };
+    private readonly Button _leaderboardRefreshButton = new() { Text = "Обновить рейтинг", Width = 145 };
     private string? _playerId;
     private string? _accessToken;
     private bool _canRebirth;
     private bool _busy;
+    private int _leaderboardTicks;
 
     public GameForm(Uri serverUri)
     {
         _http = new HttpClient { BaseAddress = serverUri };
         Text = "who is osi?";
         Width = 760;
-        Height = 570;
+        Height = 680;
         StartPosition = FormStartPosition.CenterScreen;
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false;
@@ -46,8 +49,21 @@ public class GameForm : Form
         _loginButton.Click += async (_, _) => await Authenticate("login");
         _registerButton.Click += async (_, _) => await Authenticate("register");
         _logoutButton.Click += (_, _) => Logout();
-        _timer.Tick += async (_, _) => await RefreshState();
-        Shown += (_, _) => _statusLabel.Text = "Войдите или зарегистрируйтесь, чтобы начать.";
+        _leaderboardRefreshButton.Click += async (_, _) => await RefreshLeaderboard();
+        _timer.Tick += async (_, _) =>
+        {
+            await RefreshState();
+            if (++_leaderboardTicks >= 5)
+            {
+                _leaderboardTicks = 0;
+                await RefreshLeaderboard();
+            }
+        };
+        Shown += async (_, _) =>
+        {
+            _statusLabel.Text = "Войдите или зарегистрируйтесь, чтобы начать.";
+            await RefreshLeaderboard();
+        };
         FormClosed += (_, _) => { _timer.Stop(); _http.Dispose(); };
     }
 
@@ -104,7 +120,13 @@ public class GameForm : Form
         _achievementsList.SetBounds(440, 405, 250, 115);
         Controls.Add(_achievementsList);
 
-        _statusLabel.SetBounds(30, 470, 390, 35);
+        Controls.Add(new Label { Text = "ТАБЛИЦА ЛИДЕРОВ", Font = new Font("Segoe UI", 13, FontStyle.Bold), AutoSize = true, Location = new Point(30, 425) });
+        _leaderboardList.SetBounds(30, 460, 390, 125);
+        Controls.Add(_leaderboardList);
+        _leaderboardRefreshButton.Location = new Point(30, 595);
+        Controls.Add(_leaderboardRefreshButton);
+
+        _statusLabel.SetBounds(190, 595, 525, 35);
         _statusLabel.ForeColor = Color.DarkSlateGray;
         Controls.Add(_statusLabel);
     }
@@ -162,7 +184,10 @@ public class GameForm : Form
         }
 
         if (authenticated)
+        {
             await RefreshState();
+            await RefreshLeaderboard();
+        }
     }
 
     private async Task RefreshState()
@@ -189,6 +214,32 @@ public class GameForm : Form
         finally { _busy = false; }
     }
 
+    private async Task RefreshLeaderboard()
+    {
+        try
+        {
+            var leaders = await _http.GetFromJsonAsync<List<LeaderboardEntry>>("api/leaderboard");
+            _leaderboardList.BeginUpdate();
+            try
+            {
+                _leaderboardList.Items.Clear();
+                if (leaders is not null)
+                {
+                    foreach (var leader in leaders)
+                        _leaderboardList.Items.Add($"{leader.Rank}. {leader.Username} — {leader.TotalClicks:N0} кликов — перерождений: {leader.Rebirths}");
+                }
+                if (_leaderboardList.Items.Count == 0)
+                    _leaderboardList.Items.Add("Пока нет зарегистрированных игроков.");
+            }
+            finally { _leaderboardList.EndUpdate(); }
+        }
+        catch (Exception)
+        {
+            _leaderboardList.Items.Clear();
+            _leaderboardList.Items.Add("Рейтинг недоступен. Проверьте соединение с сервером.");
+        }
+    }
+
     private async Task SendAction(string action)
     {
         if (_busy || _playerId is null || _accessToken is null) return;
@@ -203,7 +254,12 @@ public class GameForm : Form
             }
 
             var state = await response.Content.ReadFromJsonAsync<GameState>();
-            if (state != null) ShowState(state);
+            if (state != null)
+            {
+                ShowState(state);
+                if (action is "click" or "rebirth")
+                    await RefreshLeaderboard();
+            }
             _statusLabel.Text = "Данные сохранены на сервере.";
         }
         catch (Exception ex)
@@ -302,6 +358,14 @@ public class GameForm : Form
         public double ClickUpgradeCost { get; set; }
         public double PassiveUpgradeCost { get; set; }
         public List<string>? Achievements { get; set; }
+    }
+
+    private sealed class LeaderboardEntry
+    {
+        public int Rank { get; set; }
+        public string Username { get; set; } = "";
+        public long TotalClicks { get; set; }
+        public int Rebirths { get; set; }
     }
 
     private class ErrorResponse

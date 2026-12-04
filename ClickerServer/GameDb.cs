@@ -71,3 +71,7 @@ public record GameDto(
     double ClickUpgradeCost,
     double PassiveUpgradeCost,
     List<string> Achievements);
+
+public record LeaderboardPlayerDto(string Username, long TotalClicks, int Rebirths);
+
+public record LeaderboardDto(int Rank, string Username, long TotalClicks, int Rebirths);

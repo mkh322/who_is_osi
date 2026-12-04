@@ -36,6 +36,21 @@ using (var scope = app.Services.CreateScope())
 
 app.MapGet("/", () => "who is osi? API is running");
 
+app.MapGet("/api/leaderboard", async (GameDb db) =>
+{
+    var players = await (
+        from account in db.PlayerAccounts.AsNoTracking()
+        join player in db.Players.AsNoTracking()
+            on account.PlayerId equals player.Id.ToString()
+        orderby player.TotalClicks descending, account.NormalizedUsername
+        select new LeaderboardPlayerDto(account.Username, player.TotalClicks, player.Rebirths))
+        .ToListAsync();
+
+    var leaders = players.Select((player, index) =>
+        new LeaderboardDto(index + 1, player.Username, player.TotalClicks, player.Rebirths));
+    return Results.Ok(leaders);
+});
+
 app.MapPost("/api/auth/register", async (AuthRequest? request, GameDb db) =>
 {
     if (request is null)
