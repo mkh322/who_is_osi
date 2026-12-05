@@ -31,6 +31,10 @@ using (var scope = app.Services.CreateScope())
         );
         CREATE INDEX IF NOT EXISTS "IX_PlayerSessions_PlayerId"
             ON "PlayerSessions" ("PlayerId");
+        CREATE TABLE IF NOT EXISTS "ProcessedClickBatches" (
+            "BatchId" TEXT NOT NULL CONSTRAINT "PK_ProcessedClickBatches" PRIMARY KEY,
+            "PlayerId" TEXT NOT NULL
+        );
         """);
 }
 
@@ -174,6 +178,42 @@ app.MapPost("/api/game/{playerId}/click", async (string playerId, HttpContext co
     player.TotalClicks++;
     player.TotalCookiesEarned += player.ClickPower;
     await db.SaveChangesAsync();
+    return Results.Ok(ToDto(player));
+});
+
+app.MapPost("/api/game/{playerId}/clicks", async (string playerId, ClickBatchRequest? request, HttpContext context, GameDb db) =>
+{
+    var authenticatedPlayerId = await GetAuthenticatedPlayerId(context, db);
+    if (authenticatedPlayerId is null)
+        return Results.Unauthorized();
+    if (!string.Equals(playerId, authenticatedPlayerId, StringComparison.Ordinal))
+        return Results.StatusCode(StatusCodes.Status403Forbidden);
+    if (request is null || request.BatchId == Guid.Empty || request.Clicks < 1 || request.Clicks > 10000)
+        return Results.BadRequest(new { message = "Некорректная пачка кликов." });
+    if (!int.TryParse(authenticatedPlayerId, NumberStyles.None, CultureInfo.InvariantCulture, out var numericPlayerId))
+        return Results.Unauthorized();
+
+    var player = await db.Players.FindAsync(numericPlayerId);
+    if (player is null)
+        return Results.NotFound();
+
+    var batchId = request.BatchId.ToString("N");
+    if (await db.ProcessedClickBatches.AnyAsync(batch => batch.BatchId == batchId))
+        return Results.Ok(ToDto(player));
+
+    await using var transaction = await db.Database.BeginTransactionAsync();
+    ApplyPassiveIncome(player);
+    var earned = player.ClickPower * request.Clicks;
+    player.Cookies += earned;
+    player.TotalClicks += request.Clicks;
+    player.TotalCookiesEarned += earned;
+    db.ProcessedClickBatches.Add(new ProcessedClickBatch
+    {
+        BatchId = batchId,
+        PlayerId = authenticatedPlayerId
+    });
+    await db.SaveChangesAsync();
+    await transaction.CommitAsync();
     return Results.Ok(ToDto(player));
 });
 
@@ -357,8 +397,8 @@ static void ApplyPassiveIncome(PlayerState player)
     player.LastUpdatedUtc = now;
 }
 
-static double ClickUpgradeCost(int count) => Math.Round(10 * Math.Pow(1.7, count), 0);
-static double PassiveUpgradeCost(int count) => Math.Round(25 * Math.Pow(1.8, count), 0);
+static double ClickUpgradeCost(int count) => Math.Round(10 * Math.Pow(1.35, count), 0);
+static double PassiveUpgradeCost(int count) => Math.Round(25 * Math.Pow(1.35, count), 0);
 
 static GameDto ToDto(PlayerState p)
 {
@@ -380,5 +420,7 @@ static GameDto ToDto(PlayerState p)
 }
 
 public record AuthRequest(string? Username, string? Password);
+
+public record ClickBatchRequest(Guid BatchId, int Clicks);
 
 public record AuthResponse(string PlayerId, string Username, string AccessToken, DateTime ExpiresAtUtc);

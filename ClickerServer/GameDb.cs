@@ -8,6 +8,7 @@ public class GameDb : DbContext
     public DbSet<PlayerState> Players => Set<PlayerState>();
     public DbSet<PlayerAccount> PlayerAccounts => Set<PlayerAccount>();
     public DbSet<PlayerSession> PlayerSessions => Set<PlayerSession>();
+    public DbSet<ProcessedClickBatch> ProcessedClickBatches => Set<ProcessedClickBatch>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -21,6 +22,11 @@ public class GameDb : DbContext
         {
             entity.HasKey(session => session.TokenHash);
             entity.HasIndex(session => session.PlayerId);
+        });
+
+        modelBuilder.Entity<ProcessedClickBatch>(entity =>
+        {
+            entity.HasKey(batch => batch.BatchId);
         });
     }
 }
@@ -75,3 +81,9 @@ public record GameDto(
 public record LeaderboardPlayerDto(string Username, long TotalClicks, int Rebirths);
 
 public record LeaderboardDto(int Rank, string Username, long TotalClicks, int Rebirths);
+
+public class ProcessedClickBatch
+{
+    public string BatchId { get; set; } = "";
+    public string PlayerId { get; set; } = "";
+}
