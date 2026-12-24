@@ -15,6 +15,25 @@ using (var scope = app.Services.CreateScope())
 {
     var db = scope.ServiceProvider.GetRequiredService<GameDb>();
     db.Database.EnsureCreated();
+    // Добавляем новые поля без удаления существующих данных у тех, кто уже играл.
+    var newColumns = new[]
+    {
+        ("GrandmaCount", "INTEGER NOT NULL DEFAULT 0"),
+        ("FarmCount", "INTEGER NOT NULL DEFAULT 0"),
+        ("RebirthClickLevel", "INTEGER NOT NULL DEFAULT 0"),
+        ("RebirthPassiveLevel", "INTEGER NOT NULL DEFAULT 0")
+    };
+    foreach (var column in newColumns)
+    {
+        try
+        {
+            db.Database.ExecuteSqlRaw($"ALTER TABLE Players ADD COLUMN {column.Item1} {column.Item2}");
+        }
+        catch (Microsoft.Data.Sqlite.SqliteException ex) when (ex.SqliteErrorCode == 1)
+        {
+            // Колонка уже существует — продолжаем запуск.
+        }
+    }
     db.Database.ExecuteSqlRaw("""
         CREATE TABLE IF NOT EXISTS "PlayerAccounts" (
             "PlayerId" TEXT NOT NULL CONSTRAINT "PK_PlayerAccounts" PRIMARY KEY,
@@ -240,7 +259,7 @@ app.MapPost("/api/game/{playerId}/upgrade/{type}", async (string playerId, strin
             return Results.BadRequest(new { message = "Не хватает печенек." });
 
         player.Cookies -= cost;
-        player.ClickPower += 1;
+        player.ClickPower += Math.Pow(2, player.RebirthClickLevel);
         player.ClickUpgradeCount++;
     }
     else if (type == "passive")
@@ -253,10 +272,60 @@ app.MapPost("/api/game/{playerId}/upgrade/{type}", async (string playerId, strin
         player.PassivePerSecond += 1;
         player.PassiveUpgradeCount++;
     }
+    else if (type == "grandma")
+    {
+        var cost = GrandmaUpgradeCost(player.GrandmaCount);
+        if (player.Cookies < cost)
+            return Results.BadRequest(new { message = "Не хватает печенек." });
+        player.Cookies -= cost;
+        player.GrandmaCount++;
+    }
+    else if (type == "farm")
+    {
+        var cost = FarmUpgradeCost(player.FarmCount);
+        if (player.Cookies < cost)
+            return Results.BadRequest(new { message = "Не хватает печенек." });
+        player.Cookies -= cost;
+        player.FarmCount++;
+    }
     else
     {
         return Results.BadRequest(new { message = "Неизвестное улучшение." });
     }
+
+    await db.SaveChangesAsync();
+    return Results.Ok(ToDto(player));
+});
+
+app.MapPost("/api/game/{playerId}/rebirth-shop/{type}", async (string playerId, string type, HttpContext context, GameDb db) =>
+{
+    var authenticatedPlayerId = await GetAuthenticatedPlayerId(context, db);
+    if (authenticatedPlayerId is null) return Results.Unauthorized();
+    if (!string.Equals(playerId, authenticatedPlayerId, StringComparison.Ordinal))
+        return Results.StatusCode(StatusCodes.Status403Forbidden);
+    if (!int.TryParse(authenticatedPlayerId, NumberStyles.None, CultureInfo.InvariantCulture, out var numericPlayerId))
+        return Results.Unauthorized();
+    var player = await db.Players.FindAsync(numericPlayerId);
+    if (player is null) return Results.NotFound();
+
+    if (type == "click")
+    {
+        var cost = RebirthClickCost(player.RebirthClickLevel);
+        if (player.RebirthPoints < cost)
+            return Results.BadRequest(new { message = "Не хватает очков возвышения." });
+        player.RebirthPoints -= cost;
+        player.RebirthClickLevel++;
+        player.ClickPower *= 2;
+    }
+    else if (type == "passive")
+    {
+        var cost = RebirthPassiveCost(player.RebirthPassiveLevel);
+        if (player.RebirthPoints < cost)
+            return Results.BadRequest(new { message = "Не хватает очков возвышения." });
+        player.RebirthPoints -= cost;
+        player.RebirthPassiveLevel++;
+    }
+    else return Results.BadRequest(new { message = "Неизвестное улучшение магазина." });
 
     await db.SaveChangesAsync();
     return Results.Ok(ToDto(player));
@@ -279,17 +348,19 @@ app.MapPost("/api/game/{playerId}/rebirth", async (string playerId, HttpContext 
     ApplyPassiveIncome(player);
 
     // Очки перерождения начисляются за накопленные печеньки.
-    var gainedPoints = (int)Math.Floor(Math.Sqrt(player.Cookies / 10000.0));
+    var gainedPoints = (int)Math.Floor(Math.Sqrt(player.Cookies / 1000.0));
     if (gainedPoints < 1)
-        return Results.BadRequest(new { message = "Нужно минимум 10 000 печенек для перерождения." });
+        return Results.BadRequest(new { message = "Нужно минимум 1 000 печенек для возвышения." });
 
     player.RebirthPoints += gainedPoints;
     player.Rebirths++;
     player.Cookies = 0;
-    player.ClickPower = 1;
+    player.ClickPower = Math.Pow(2, player.RebirthClickLevel);
     player.PassivePerSecond = 0;
     player.ClickUpgradeCount = 0;
     player.PassiveUpgradeCount = 0;
+    player.GrandmaCount = 0;
+    player.FarmCount = 0;
     player.LastUpdatedUtc = DateTime.UtcNow;
 
     await db.SaveChangesAsync();
@@ -391,7 +462,7 @@ static void ApplyPassiveIncome(PlayerState player)
 {
     var now = DateTime.UtcNow;
     var seconds = Math.Clamp((now - player.LastUpdatedUtc).TotalSeconds, 0, 60 * 60 * 24);
-    var earned = seconds * player.PassivePerSecond;
+    var earned = seconds * GetTotalPassivePerSecond(player);
     player.Cookies += earned;
     player.TotalCookiesEarned += earned;
     player.LastUpdatedUtc = now;
@@ -399,6 +470,13 @@ static void ApplyPassiveIncome(PlayerState player)
 
 static double ClickUpgradeCost(int count) => Math.Round(10 * Math.Pow(1.35, count), 0);
 static double PassiveUpgradeCost(int count) => Math.Round(25 * Math.Pow(1.35, count), 0);
+static int GrandmaUpgradeCost(int count) => (int)Math.Round(100 * Math.Pow(1.35, count), 0);
+static int FarmUpgradeCost(int count) => (int)Math.Round(500 * Math.Pow(1.35, count), 0);
+static int RebirthClickCost(int level) => 1 + level * 2;
+static int RebirthPassiveCost(int level) => 1 + level * 2;
+static double GetTotalPassivePerSecond(PlayerState p) =>
+    (p.PassivePerSecond + p.GrandmaCount * 5 + p.FarmCount * 10) *
+    Math.Pow(2, p.RebirthPassiveLevel);
 
 static GameDto ToDto(PlayerState p)
 {
@@ -407,14 +485,18 @@ static GameDto ToDto(PlayerState p)
     if (p.TotalClicks >= 100) achievements.Add("100 кликов");
     if (p.TotalClicks >= 1000) achievements.Add("Ты не устал?");
     if (p.TotalCookiesEarned >= 1000) achievements.Add("Первая тысяча");
-    if (p.PassivePerSecond >= 10) achievements.Add("Пассивный доход 10/сек");
+    if (GetTotalPassivePerSecond(p) >= 10) achievements.Add("Пассивный доход 10/сек");
     if (p.Rebirths >= 1) achievements.Add("Первое перерождение");
     if (p.Rebirths >= 5) achievements.Add("Пять перерождений");
 
     return new GameDto(
-        p.Id.ToString(CultureInfo.InvariantCulture), p.Cookies, p.ClickPower, p.PassivePerSecond,
+        p.Id.ToString(CultureInfo.InvariantCulture), p.Cookies, p.ClickPower, GetTotalPassivePerSecond(p),
         p.TotalClicks, p.TotalCookiesEarned, p.ClickUpgradeCount,
-        p.PassiveUpgradeCount, p.RebirthPoints, p.Rebirths,
+        p.PassiveUpgradeCount, p.GrandmaCount, p.FarmCount,
+        GrandmaUpgradeCost(p.GrandmaCount), FarmUpgradeCost(p.FarmCount),
+        p.RebirthClickLevel, p.RebirthPassiveLevel,
+        RebirthClickCost(p.RebirthClickLevel), RebirthPassiveCost(p.RebirthPassiveLevel),
+        p.RebirthPoints, p.Rebirths,
         ClickUpgradeCost(p.ClickUpgradeCount),
         PassiveUpgradeCost(p.PassiveUpgradeCount), achievements);
 }

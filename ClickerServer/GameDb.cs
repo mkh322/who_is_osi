@@ -43,6 +43,10 @@ public class PlayerState
     public double TotalCookiesEarned { get; set; }
     public int ClickUpgradeCount { get; set; }
     public int PassiveUpgradeCount { get; set; }
+    public int GrandmaCount { get; set; }
+    public int FarmCount { get; set; }
+    public int RebirthClickLevel { get; set; }
+    public int RebirthPassiveLevel { get; set; }
     public int RebirthPoints { get; set; }
     public int Rebirths { get; set; }
     public DateTime LastUpdatedUtc { get; set; } = DateTime.UtcNow;
@@ -72,6 +76,14 @@ public record GameDto(
     double TotalCookiesEarned,
     int ClickUpgradeCount,
     int PassiveUpgradeCount,
+    int GrandmaCount,
+    int FarmCount,
+    int GrandmaUpgradeCost,
+    int FarmUpgradeCost,
+    int RebirthClickLevel,
+    int RebirthPassiveLevel,
+    int RebirthClickCost,
+    int RebirthPassiveCost,
     int RebirthPoints,
     int Rebirths,
     double ClickUpgradeCost,
